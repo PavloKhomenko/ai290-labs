@@ -98,6 +98,21 @@ and "unusual" is not "harmful": large good-faith edits by experienced editors ar
 Also rejected: regression on time-to-revert, because most edits are never reverted and the
 consumer needs an order, not a duration.
 
+**LLM component (Lab 3): an auxiliary job over a corpus.** The model ranks; the LLM explains. For an
+edit in the queue, the patroller (later the Lab 5 agent) describes what the edit did, and the LLM answers
+which Ukrainian Wikipedia policy applies and what the patroller should do, citing only policy text
+retrieved for it (F8). It never decides or scores: the label stays with the LightGBM model and the human.
+The "same task by an LLM" shape (zero-shot revert prediction) is not used: the model's inputs are
+metadata counters a text model has no advantage on, and scoring 2,700 edits a day through an API would
+cost more than the whole serving path.
+
+- **Corpus:** the 93 pages of `Категорія:Офіційні правила Вікіпедії` and `Категорія:Настанови Вікіпедії`
+  of uk.wikipedia.org (policies and guidelines), 653k characters of plain text, public under
+  CC BY-SA 4.0. Snapshot (page title, revision id, text) committed as `corpus/policies.jsonl` by
+  `make corpus`; refreshed monthly (5.2).
+- **Metric:** retrieval hit rate@5 and MRR@5 at document level, and an answer score 1-5 from an
+  LLM judge against reference answers, on a 40-question evaluation set (5.4).
+
 ### 5.2 Data
 
 **Sources**
@@ -172,6 +187,18 @@ PostgreSQL, built by the `build_features` task)
 Deferred features: `user_revert_rate_90d`, `page_revert_rate_90d` (need more than 30 days of
 matured labels), added-text statistics and `tfidf_lr_score` (need diffs).
 
+**LLM component (Lab 3).** All settings in `configs/llm.yaml`.
+
+| Stage | Technique | Setting |
+|---|---|---|
+| Chunking | fixed character windows, cut back to the last space; page title prepended before embedding | 800 chars, overlap 100 |
+| Embedding | `intfloat/multilingual-e5-small` (sentence-transformers, CPU, 384 dims, `query:`/`passage:` prefixes) | normalized vectors |
+| Index | pgvector 0.8.7 in the existing PostgreSQL, table `policy_chunks_384`, rows keyed by `index_hash` | exact cosine scan (971 rows need no HNSW) |
+| Retrieval | top-k nearest chunks | k = 5 |
+| Generation | `gemini-3.5-flash-lite` via the OpenAI-compatible Gemini endpoint, `prompts/answer.md` | temperature 0, max 400 tokens |
+| Baseline | the same model with no retrieval, `prompts/closed_book.md` | same |
+| Judge | `gemini-3.6-flash`, `prompts/judge.md` | temperature 0 |
+
 ### 5.4 Experimentation and validation
 
 **Split: by time, with a gap equal to the label maturity window.** A random split would put
@@ -198,6 +225,26 @@ enough positives per slice.
 which are excluded from the challenger's training window so neither model has seen them.
 Promotion requires PR-AUC + 0.01 with a paired bootstrap 95% interval excluding zero, no slice
 worse by more than 0.02, and human approval (5.5).
+
+**LLM component (Lab 3).** Evaluation set `eval/policy_qa.jsonl`: 40 patrol situations, each with
+the relevant policy pages (1-2) and a reference answer, drafted by an LLM (Claude) from the corpus and
+reviewed by the owner. No question contains the title of its relevant page (checked when the set is
+written): it describes the situation ("replaced the text with swear words"), not the policy
+("vandalism"). Metrics, all computed by `src/ukwiki_patrol/llm/evaluate.py` and logged per run to MLflow
+experiment `ukwiki-patrol-llm`:
+
+- hit rate@k, MRR@k and hit rate@1 at **document level**, so chunk sizes are comparable;
+- answer score: judge 1-5 against the reference. The judge is a different, larger model than the
+  answerer (self-preference), its prompt is hashed like every prompt, and 8 judged answers were checked
+  by hand;
+- citation accuracy (the answer cites a relevant page) and ungrounded-citation rate (it cites a page the
+  retriever did not return), computed by code without a judge;
+- tokens, cost and p50/p95 latency of the answer calls.
+
+Each run carries `git_commit`, `prompt_hash`, `judge_prompt_hash`, `eval_set_hash`, `corpus_hash` and
+`index_hash`, and refuses to run on an uncommitted tree. One parameter is changed per run (chunk size
+400 / 800 / 1600, results in 7.2). The set is reused after every change; it is small and LLM-drafted,
+so it measures regressions, not absolute quality.
 
 ### 5.5 Human in the loop
 
@@ -264,6 +311,34 @@ flowchart TB
     L7 -- "alert, owner retrains" --> L4
 ```
 
+**Retrieval pipeline (Lab 3).** Ingestion on top, the query path underneath; every setting comes
+from `configs/llm.yaml`.
+
+```mermaid
+flowchart LR
+    CFG(("configs/llm.yaml<br/>chunk 800, overlap 100<br/>multilingual-e5-small<br/>top-k 5"))
+    subgraph ING["Ingestion: make index"]
+        direction LR
+        C["Corpus<br/>93 uk policy pages<br/>corpus/policies.jsonl"] --> CH["Chunk<br/>800 chars, overlap 100"] --> E["Embed<br/>multilingual-e5-small, CPU"] --> IX[("pgvector 0.8.7<br/>policy_chunks_384<br/>keyed by index_hash")]
+    end
+    subgraph QRY["Query path"]
+        direction LR
+        Q["Question<br/>patroller / eval set"] --> R["Retrieve top-k<br/>k = 5"] --> L["LLM: gemini-3.5-flash-lite<br/>prompts/answer.md (hashed)"] --> A["Answer with citations<br/>tokens, cost, latency to MLflow"]
+    end
+    CFG -.-> CH
+    CFG -.-> E
+    CFG -.-> R
+    IX -- "nearest chunks" --> R
+```
+
+**Evaluation loop (Lab 3).**
+
+```mermaid
+flowchart LR
+    ES["Evaluation set<br/>40 questions, relevant pages + reference"] --> RUN["Retrieval + answer<br/>configs/llm.yaml"] --> M["Metrics<br/>hit@5, MRR@5, citation accuracy<br/>judge gemini-3.6-flash, prompts/judge.md"] --> ML["MLflow run<br/>params, metrics, prompt hashes,<br/>index hash, commit"]
+    ML -- "compare, pick next value" --> CH1["Change one parameter<br/>chunk size: 400, 800, 1600"] -- "run again" --> RUN
+```
+
 **Deployment, first draft.** Every local component with its managed equivalent
 (AWS · GCP · Azure). Lab 4 replaces this with the real cluster topology.
 
@@ -303,8 +378,8 @@ and MLflow with `docker-compose.yml` (`make up`); Minikube arrives in Lab 4.
 | Kubernetes cluster | Minikube 1.33.1, Kubernetes 1.30.0, docker driver, 4 GB | Amazon EKS | GKE | AKS |
 | Model and data monitoring | Evidently | SageMaker Model Monitor | Vertex AI Model Monitoring | Azure ML model monitoring |
 | Metrics store, dashboards | Prometheus, Grafana | Amazon CloudWatch | Cloud Monitoring | Azure Monitor |
-| Vector store (Lab 3) | pgvector 0.8.7 (`pgvector/pgvector:pg16`) | OpenSearch Serverless vector search | Vertex AI Vector Search | Azure AI Search |
-| LLM inference (Lab 3) | LLM via API | Amazon Bedrock | Vertex AI generative AI | Azure OpenAI |
+| Vector store (Lab 3) | pgvector 0.8.7 (`pgvector/pgvector:0.8.7-pg16-trixie`, replaces `postgres:16`; trixie keeps the glibc collation of the existing volume), embeddings `multilingual-e5-small` on CPU | OpenSearch Serverless vector search | Vertex AI Vector Search | Azure AI Search |
+| LLM inference (Lab 3) | Gemini API, OpenAI-compatible endpoint: `gemini-3.5-flash-lite` (answers), `gemini-3.6-flash` (judge) | Amazon Bedrock | Vertex AI generative AI | Azure OpenAI |
 
 ### 6.3 Performance
 
@@ -322,6 +397,18 @@ and MLflow with `docker-compose.yml` (`make up`); Minikube arrives in Lab 4.
   latency from ~2 min to seconds at a rate of 0.04 events/s, which does not justify running
   Kafka. The real-time `/score` exists for the queue page and the agent, which ask about single
   edits.
+- **LLM explanations (Lab 3), API rather than local inference.** Measured over 40 calls per run
+  (7.2): RAG answers take **1.04 s p50 / 1.56 s p95** with `gemini-3.5-flash-lite` at 1,423 input and
+  68 output tokens; query embedding and the pgvector scan add tens of milliseconds on CPU. Explanations
+  are requested by a human on demand (≈ 300/day, ≈ 0.004/s), so a 3 s p95 budget is enough and the API
+  meets it with margin. Self-hosting was rejected (7.1): on this laptop (Apple Silicon, 16 GB, no NVIDIA
+  GPU) vLLM runs only on CPU from a locally built image, needs ~7 GB of memory next to Minikube's 4 GB,
+  and is limited to 0.5-1.5 B models, which answer in 1-2 s for a short prompt but would be slower on
+  ~1,400-token RAG prompts and weaker in Ukrainian. The costs accepted with the API: the corpus and
+  questions leave the machine (acceptable: both are public policy text, no user identifiers, 6.8); the
+  provider can change or retire a model behind a name (pinned names, see 6.9); and a network dependency
+  (the explanation is optional, the queue works without it). In Lab 4 the service is a thin container
+  calling the URL in `configs/llm.yaml`.
 
 ### 6.4 Security
 
@@ -392,12 +479,22 @@ Estimated monthly cost of the cloud column on AWS, eu-central-1. Only the servin
 | SageMaker Model Monitor | one daily ml.m5.large job, 15 min | ~5 |
 | Amazon CloudWatch | metrics, logs, alarms | ~15 |
 | OpenSearch Serverless (Lab 3) | minimum OCUs | ~350 |
-| Amazon Bedrock (Lab 3) | ~300 explanations/day × 3k tokens, small model | ~10 |
+| Amazon Bedrock (Lab 3) | ~300 explanations/day × 3k tokens, small model; see the measured cost below | ~10 |
 | **Total** | | **≈ 1,350** |
 
 About 85% of the cost is three always-on managed control planes (MWAA, SageMaker MLflow,
 OpenSearch Serverless), not compute. A cheaper variant runs Airflow and MLflow on the EKS nodes
 and pgvector on RDS for ≈ 200 USD/month; that trade-off is kept as an alternative (7.1).
+
+**LLM, measured (Lab 3).** From our own runs, with the provider-reported tokens and Gemini list prices
+(0.30 / 2.50 USD per 1M input / output tokens for `gemini-3.5-flash-lite`): a RAG explanation at the
+configured chunk size of 800 costs **0.00060 USD** (1,423 tokens in, 68 out); 400-char chunks 0.00044,
+1600-char chunks 0.00095, closed book 0.00042. At ≈ 300 explanations a day that is **≈ 5.4 USD/month**,
+inside the 10 USD ceiling (4.2). Evaluation is a separate cost: one 40-question run costs ≈ 0.02 USD
+of answers plus ≈ 0.15 USD of judging (`gemini-3.6-flash`, a reasoning model whose hidden reasoning
+tokens are billed: ~150 output tokens for a one-digit verdict). Local resources: index build 90 s of
+laptop CPU for 971 chunks, embedding model ≈ 0.5 GB of RAM; the vector table is a few MB in PostgreSQL.
+No GPU is used.
 
 ### 6.8 Integration points
 
@@ -432,6 +529,7 @@ and pgvector on RDS for ≈ 200 USD/month; that trade-off is kept as an alternat
 | Adversarial adaptation by vandals | Weekly retrain; text n-grams instead of a fixed word list only |
 | Wikimedia throttles or blocks the collector | Etiquette in 6.4; cache diffs; history from dumps instead of the API |
 | Business and model metric diverge (PR-AUC up, capture@10% flat) | Report both; capture@10% is the promotion guard for the queue |
+| LLM provider changes or retires the model behind a name (`gemini-3.5-flash` is already routed to 3.6) | Pinned model names, never `*-latest`; rerun `make rag-eval` after any provider notice: a shift in answer score or tokens per request shows it |
 | Laptop resources: Minikube 4 GB plus Airflow and MLflow | Airflow LocalExecutor; run training outside the cluster if memory is short |
 
 ## 7 Appendix
@@ -444,6 +542,9 @@ and pgvector on RDS for ≈ 200 USD/month; that trade-off is kept as an alternat
 | Architecture | Streaming: EventStreams → Kafka → Spark | Seconds of latency; real stream for Lab 4 drift | Two more services, harder idempotency, 0.04 events/s does not need it | Micro-batch meets the 10-minute freshness |
 | Infra (cost) | Managed MWAA + SageMaker MLflow | No operations work | ≈ 800 USD/month of control planes (6.7) | In a real deployment: Airflow and MLflow on EKS |
 | Tool | Feast feature store | Point-in-time joins, one registry of features | One more service; a handful of counters at 0.04 edits/s fit one PostgreSQL table; dumps already carry as-of-edit counters | Shared `features.py` + PostgreSQL table; revisit if features multiply |
+| LLM inference | Self-hosted vLLM (CPU Docker image built locally) with a 0.5-1.5 B instruct model | Free per call, corpus stays local, no provider can change the model | No NVIDIA GPU on the laptop: CPU only, ~7 GB RAM next to Minikube's 4 GB, small models weak in Ukrainian, slower on 1.4k-token RAG prompts | API: ≈ 0.0006 USD per explanation (6.7), p95 1.6 s; corpus is public |
+| LLM task | Same task by an LLM: zero-shot revert prediction | Same metric as Lab 2, direct comparison | Inputs are metadata counters; ~2,700 calls/day; no diff text in the batch | LLM explains with policy, the model ranks (5.1) |
+| Vector store | Qdrant | Purpose-built, filtering, HNSW by default | One more service to run and back up | pgvector in the PostgreSQL already running; < 1k rows |
 | Label | Page deletion only | Catches vandal page creations | Rare, delay of days to weeks | Kept as a second label column `page_deleted` |
 
 ### 7.2 Experiment results
@@ -460,6 +561,27 @@ Lab 2, MLflow experiment `ukwiki-patrol`, data `f4cbadfd0ac13f6c59cc285096808665
 LightGBM beats the rule on both ranking metrics and passes the "rule + 0.05" part of the model
 target in section 3, but not the absolute PR-AUC ≥ 0.25; that target stays an **Assumption** until
 text features and the dumps are added. Neither model reaches precision 0.30 at useful recall.
+
+**Lab 3, LLM component.** MLflow experiment `ukwiki-patrol-llm`, commit `f69acf7`, evaluation set
+`eval/policy_qa.jsonl` (40 questions), answerer `gemini-3.5-flash-lite` at temperature 0, judge
+`gemini-3.6-flash`, prompt hashes `412ff599a85e` (RAG) / `ae1c3845b524` (closed book) / judge
+`556c75f9db8d`. Parameter varied: chunk size, with overlap 100, `multilingual-e5-small` and top-k 5
+fixed.
+
+| Run | chunk size | hit rate@5 | MRR@5 | hit@1 | answer score (1-5) | citation accuracy | USD / request | p50 / p95 s | MLflow run id |
+|---|---|---|---|---|---|---|---|---|---|
+| closed book | – | – | – | – | 4.48 | 0.28 | 0.00042 | 1.41 / 2.02 | `659036a745af4ce2a1f7f947aed36623` |
+| RAG | 400 | 0.525 | 0.359 | 0.275 | 2.68 | 0.40 | 0.00044 | 0.96 / 1.36 | `0fa18d413db74de099dbbf76baa81023` |
+| RAG | 800 | 0.525 | 0.354 | 0.250 | 2.78 | 0.33 | 0.00060 | 1.04 / 1.56 | `c8b75ff127954d0db5fb1fcb03295d95` |
+| RAG | 1600 | 0.475 | 0.381 | 0.325 | 2.80 | 0.40 | 0.00095 | 1.18 / 1.65 | `1ccb8e41cf2d4fb4a9883cb0c094668c` |
+
+Retrieval limits the answers: in the 800 run, questions whose relevant page was retrieved score 3.57,
+the rest 1.89, because the prompt makes the model decline when the fragments do not cover the question.
+Closed book scores higher from the model's memory but cites a correct page in 28% of answers and invents
+policy names, so its answers cannot be checked; RAG is kept for the citations. Chunk size trades
+recall for rank (1600: fewer pages found, found pages ranked higher) and moves the answer score by less
+than 0.15; the next experiment is the embedding model. Chunk size 800 stays in the config: same hit
+rate as 400, cheaper than 1600.
 
 ### 7.3 Performance benchmarks
 
